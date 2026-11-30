@@ -15,7 +15,7 @@ class _W8A8SwiGLU(nn.Module):
         weight = linear.weight.detach().float()
         scale = weight.abs().amax(dim=1) / 127
         scale = torch.where(scale == 0, 1.0, scale)
-        self.register_buffer("weight", (weight / scale[:, None]).round().clamp(-127, 127).to(torch.int8).contiguous())
+        self.register_buffer("weight", (weight / scale[:, None]).round().clamp(-127, 127).to(torch.int8).T.contiguous())
         self.register_buffer("scale", scale)
         self.register_buffer("bias", linear.bias.detach().float())
         self.output_features = linear.out_features // 2
@@ -27,7 +27,7 @@ class _W8A8SwiGLU(nn.Module):
             self.weight.data = torch_npu.npu_format_cast(self.weight.clone(), 29)
         quantized, token_scale = torch_npu.npu_dynamic_quant(x.reshape(-1, x.shape[-1]).to(torch.float16).contiguous())
         output = torch.ops.mindiesd.eagle_quant_batch_matmul_swiglu_vae(
-            quantized, self.weight, self.scale, None, self.bias, token_scale, torch.float16, transpose_x2=True
+            quantized, self.weight, self.scale, None, self.bias, token_scale, torch.float16, transpose_x2=False
         )
         return output.reshape(*x.shape[:-1], self.output_features)
 
