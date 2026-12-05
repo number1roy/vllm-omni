@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""Online INT8 K/V FIA and hardware selection for attention quantization."""
+
+from typing import Literal
+
+import torch
+
+FIAQuantizationPrecision = Literal["int8", "mxfp8"]
+
+
+def resolve_npu_fia_precision(device: torch.device) -> FIAQuantizationPrecision:
+    """Select only the hardware families with a declared FIA quantization path."""
+    import torch_npu
+
+    device_name = torch_npu.npu.get_device_name(device)
+    if device_name.startswith("Ascend910B"):
+        return "int8"
+    if device_name.startswith("Ascend950"):
+        return "mxfp8"
+    raise ValueError(f"NPU FIA quantization requires Ascend 910B or 950, got {device_name!r}")
+
+
+def _quantize_bsnd(tensor: torch.Tensor, *, per_channel: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    import torch_npu
+
+    batch, sequence_length, num_heads, head_dim = tensor.shape
+    if per_channel:
+        matrix = tensor.permute(2, 3, 0, 1).reshape(num_heads * head_dim, batch * sequence_length)
+    else:
+        matrix = tensor.reshape(batch * sequence_length, num_heads * head_dim)
+    payload, scale = torch_npu.npu_dynamic_quant(matrix.contiguous())
+    if per_channel:
+        payload = payload.reshape(num_heads, head_dim, batch, sequence_length).permute(2, 3, 0, 1).contiguous()
+        scale = scale.reshape(num_heads, head_dim)
+    else:
+        payload = payload.reshape(batch, sequence_length, num_heads, head_dim)
+        scale = scale.reshape(batch, sequence_length)
+    return payload, scale
+
+
+def int8_kv_fia(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    """Run BSND FIA with floating Q and native dynamic INT8 K/V quantization."""
+    import torch_npu
+
+    num_heads, head_dim = query.shape[-2:]
+    per_channel = query.dtype == torch.float16
+    key_int8, key_scale = _quantize_bsnd(key, per_channel=per_channel)
+    value_int8, value_scale = _quantize_bsnd(value, per_channel=per_channel)
+    quantization_arguments: dict[str, torch.Tensor | int]
+    if per_channel:
+        quantization_arguments = {"antiquant_scale": torch.stack((key_scale, value_scale)).to(query.dtype)}
+    else:
+        quantization_arguments = {
+            "key_antiquant_scale": key_scale.unsqueeze(0),
+            "value_antiquant_scale": value_scale.unsqueeze(0),
+            "key_antiquant_mode": 1,
+            "value_antiquant_mode": 1,
+        }
+    output, _ = torch_npu.npu_fused_infer_attention_score(
+        query.contiguous(),
+        key_int8,
+        value_int8,
+        num_heads=num_heads,
+        num_key_value_heads=num_heads,
+        input_layout="BSND",
+        scale=head_dim**-0.5,
+        pre_tokens=2147483647,
+        next_tokens=2147483647,
+        sparse_mode=0,
+        inner_precise=0,
+        softmax_lse_flag=False,
+        **quantization_arguments,
+    )
+    return output

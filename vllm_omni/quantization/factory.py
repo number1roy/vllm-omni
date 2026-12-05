@@ -122,6 +122,12 @@ def _build_int8(**kw: Any) -> QuantizationConfig:
     return DiffusionInt8Config(**kw)
 
 
+def _build_npu_fia(**kw: Any) -> QuantizationConfig:
+    from .npu_fia_config import DiffusionNPUFIAConfig
+
+    return DiffusionNPUFIAConfig(**kw)
+
+
 def _build_convrot_int8(**kw: Any) -> QuantizationConfig:
     """Lazy import for ConvRot rotated W8A8 diffusion config (CUDA only)."""
     from .convrot_config import DiffusionConvRotInt8Config
@@ -218,6 +224,7 @@ def _build_torchao_float8_weight_only(**kw: Any) -> QuantizationConfig:
 _OVERRIDES: dict[str, Callable[..., QuantizationConfig]] = {
     "fp8": _build_fp8,
     "int8": _build_int8,
+    "npu_fia": _build_npu_fia,
     "convrot_int8": _build_convrot_int8,
     "convrot_int4": _build_convrot_int4,
     "bitsandbytes": _build_bitsandbytes,
@@ -390,7 +397,7 @@ def _build_single(method: str, **kwargs: Any) -> QuantizationConfig:
         args = resolve_quantization_config(method, kwargs or None)
         if args is None:
             raise ValueError("Online quantization requires quantization config arguments")
-        return config_cls(args)
+        return OnlineQuantizationConfig(args)
 
     try:
         return config_cls(**kwargs)
@@ -611,7 +618,7 @@ def resolve_quant_config_from_disk(
         and qc_kwargs.get("weight_block_size") is None
         and getattr(quant_config, "online_block_size", None) is not None
     ):
-        qc_kwargs["online_block_size"] = quant_config.online_block_size
+        qc_kwargs["online_block_size"] = getattr(quant_config, "online_block_size")
 
     if disk_marks_serialized:
         logger.info(
