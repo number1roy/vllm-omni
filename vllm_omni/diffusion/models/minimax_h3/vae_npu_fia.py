@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from .ops.vae.dispatch import supports_h3_vae_npu_fia
+from .vae_fia_value import bind_early_fia_value
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -133,6 +134,11 @@ def _fused_infer_attention(query: torch.Tensor, key: torch.Tensor, value: torch.
     return hidden_states.transpose(1, 2).nan_to_num(0.0)
 
 
+def _prepare_float_fia_value_layout(value: torch.Tensor) -> torch.Tensor:
+    # Preserve the BSND view while materializing the FIA input in BNSD order.
+    return value.transpose(1, 2).contiguous().transpose(1, 2)
+
+
 def install_vae_npu_fia(
     decoder: torch.nn.Module | None,
     device: torch.device,
@@ -154,6 +160,14 @@ def install_vae_npu_fia(
         return
     stats = {"calls": 0, "fallbacks": 0}
     seen_fallback_reasons = set()
+    if quantization == "int8":
+        from vllm_omni.platforms.npu.quant.fia import prepare_int8_fia_value_layout
+
+        prepare_value_layout = prepare_int8_fia_value_layout
+    elif quantization == "mxfp8":
+        prepare_value_layout = torch.Tensor.contiguous
+    else:
+        prepare_value_layout = _prepare_float_fia_value_layout
 
     def _maybe_log_stats():
         if (stats["calls"] + stats["fallbacks"]) % _STATS_LOG_INTERVAL == 0:
@@ -191,7 +205,10 @@ def install_vae_npu_fia(
                 _maybe_log_stats()
                 return original(query, key, value, pack_info)
             out = fused_attention(query, key, value)
-            if quantization is not None:
+            if quantization == "mxfp8":
+                # The native MXFP8 result is owned by this call.
+                out.nan_to_num_(0.0)
+            elif quantization is not None:
                 out = out.nan_to_num(0.0)
             stats["calls"] += 1
             if stats["calls"] == 1:
@@ -216,6 +233,7 @@ def install_vae_npu_fia(
         return
     for attn, wrapped_attention in attention_wrappers:
         attn.perform_attention = wrapped_attention
+        bind_early_fia_value(attn, prepare_value_layout)
         attn._h3_decoder_fused_infer_attention = True
     decoder._h3_npu_fia_stats = stats
     decoder._h3_npu_fia_precision = precision_label

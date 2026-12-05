@@ -143,7 +143,7 @@ def _perform_mxfp8_attention_npu(
 
     logger.info_once("MiniMax H3 Video VAE uses MindIE-SD MXFP8 quantized attention.")
     # Match the checkpoint's flash.py before the result reaches to_out.
-    return _run_mxfp8_fa(self._omni_mxfp8_fa, query, key, value).nan_to_num(0.0)
+    return _run_mxfp8_fa(self._omni_mxfp8_fa, query, key, value).nan_to_num_(0.0)
 
 
 def _run_mxfp8_fa(
@@ -155,10 +155,13 @@ def _run_mxfp8_fa(
     quant_fa = backend.forward_fa_quant_npu
     if query.shape[0] == 1 or query.shape[1] % 64 == 0:
         return quant_fa(query, key, value, _MXFP8_FA_METADATA)
+    if query.device.type == "npu":
+        from vllm_omni.platforms.npu.quant.fia import mxfp8_tile_batched_fia
+
+        return mxfp8_tile_batched_fia(query, key, value, softmax_scale=backend.softmax_scale)
 
     # MindIE flattens BSND into TND and groups V scales across 64 sequence
-    # rows. An unaligned tile must keep its own scale groups and sequence end.
-    # Write into the result as each tile completes to keep scratch bounded.
+    # rows. Keep the per-tile behavior for backends outside the native NPU path.
     output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     for index in range(query.shape[0]):
         tile = slice(index, index + 1)
@@ -228,6 +231,10 @@ def install_h3_vae_mxfp8(
     for attention, backend in attention_layers:
         attention._omni_mxfp8_fa = backend
         attention.perform_attention = MethodType(_perform_mxfp8_attention_npu, attention)
+        if device.type == "npu":
+            from .vae_fia_value import bind_early_fia_value
+
+            bind_early_fia_value(attention, torch.Tensor.contiguous)
     logger.info(
         "Applied online A5 MXFP8 to %d MiniMax H3 video decoder projections and %d attention layers",
         len(targets),
