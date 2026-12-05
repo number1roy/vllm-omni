@@ -27,15 +27,19 @@ _MXFP8_FA_METADATA = AttentionMetadata(extra={"kv_cache_dtype": "mxfp8"})
 
 
 def supports_h3_vae_mxfp8_cpu_load(config: QuantizationConfig, device: torch.device) -> bool:
-    """Keep CPU placement when only the native H3 Video VAE needs device-side quantization."""
+    """Keep CPU placement when only H3 Video VAE projections or attention need quantization."""
     if device.type != "npu" or not isinstance(config, ComponentQuantizationConfig) or config.default_config is not None:
         return False
     components = config.component_configs
     video_vae_config = components.get("video_vae")
+    attention_config = components.get("video_vae_attention")
+    projections_enabled = video_vae_config is not None and video_vae_config.get_name() == "mxfp8"
+    attention_enabled = attention_config is not None and attention_config.get_name() == "npu_fia"
     return (
-        video_vae_config is not None
-        and video_vae_config.get_name() == "mxfp8"
-        and all(name == "video_vae" or child is None for name, child in components.items())
+        (projections_enabled or attention_enabled)
+        and (video_vae_config is None or projections_enabled)
+        and (attention_config is None or attention_enabled)
+        and all(name in ("video_vae", "video_vae_attention") or child is None for name, child in components.items())
     )
 
 
@@ -139,7 +143,7 @@ def _perform_mxfp8_attention_npu(
 
     logger.info_once("MiniMax H3 Video VAE uses MindIE-SD MXFP8 quantized attention.")
     # Match the checkpoint's flash.py before the result reaches to_out.
-    return _run_mxfp8_fa(self._omni_mxfp8_fa, query, key, value).nan_to_num(0.0)
+    return _run_mxfp8_fa(self._omni_mxfp8_fa, query, key, value).nan_to_num_(0.0)
 
 
 def _run_mxfp8_fa(
@@ -151,10 +155,13 @@ def _run_mxfp8_fa(
     quant_fa = backend.forward_fa_quant_npu
     if query.shape[0] == 1 or query.shape[1] % 64 == 0:
         return quant_fa(query, key, value, _MXFP8_FA_METADATA)
+    if query.device.type == "npu":
+        from vllm_omni.platforms.npu.quant.fia import mxfp8_tile_batched_fia
+
+        return mxfp8_tile_batched_fia(query, key, value, softmax_scale=backend.softmax_scale)
 
     # MindIE flattens BSND into TND and groups V scales across 64 sequence
-    # rows. An unaligned tile must keep its own scale groups and sequence end.
-    # Write into the result as each tile completes to keep scratch bounded.
+    # rows. Keep the per-tile behavior for backends outside the native NPU path.
     output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     for index in range(query.shape[0]):
         tile = slice(index, index + 1)
@@ -168,6 +175,7 @@ def install_h3_vae_mxfp8(
     *,
     device: torch.device,
     load_device: torch.device,
+    quantize_attention: bool = True,
 ) -> None:
     blocks = getattr(decoder, "transformer_blocks", None)
     if not isinstance(blocks, nn.ModuleList) or not blocks:
@@ -195,10 +203,11 @@ def install_h3_vae_mxfp8(
         # The released MiniMaxAI/MiniMax-H3 FL2VA and Ref2VA video_vae
         # attention.py delegates dense attention to flash.py, which calls
         # PyTorch SDPA without an explicit scale (1 / sqrt(head_dim)).
-        backend = FlashAttentionImpl(
-            num_heads=heads, head_size=head_dim, softmax_scale=head_dim**-0.5, qkv_layout="BSND"
-        )
-        attention_layers.append((attention, backend))
+        if quantize_attention:
+            backend = FlashAttentionImpl(
+                num_heads=heads, head_size=head_dim, softmax_scale=head_dim**-0.5, qkv_layout="BSND"
+            )
+            attention_layers.append((attention, backend))
         projections = (
             (attention, ("to_qkv", "to_out")),
             (getattr(block, "ff", None), ("w1", "w2")),
@@ -222,6 +231,10 @@ def install_h3_vae_mxfp8(
     for attention, backend in attention_layers:
         attention._omni_mxfp8_fa = backend
         attention.perform_attention = MethodType(_perform_mxfp8_attention_npu, attention)
+        if device.type == "npu":
+            from .vae_fia_value import bind_early_fia_value
+
+            bind_early_fia_value(attention, torch.Tensor.contiguous)
     logger.info(
         "Applied online A5 MXFP8 to %d MiniMax H3 video decoder projections and %d attention layers",
         len(targets),

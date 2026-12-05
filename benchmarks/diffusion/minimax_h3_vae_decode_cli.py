@@ -26,10 +26,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--inputs", type=Path, required=True, help="torch.save((video_latent, audio_latent))")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--additional-config", type=json.loads, help="JSON object with MiniMax-H3 Video VAE options")
+    parser.add_argument(
+        "--diffusion-quantization-config", type=json.loads, help="Unified component quantization config"
+    )
     return parser
 
 
-def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, dict[str, bool]]:
+def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, dict[str, object]]:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.warmups < 0:
@@ -38,13 +41,17 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, dict[
         parser.error("--formals must be >= 1; at least one formal sample is required")
     if args.allowed_fia_fallbacks < 0:
         parser.error("--allowed-fia-fallbacks must be >= 0")
-    video_options: dict[str, bool] = {}
+    video_options: dict[str, object] = {}
     if args.additional_config is not None:
         if not isinstance(args.additional_config, dict):
             parser.error("--additional-config must be a JSON object")
         from vllm_omni.diffusion.models.minimax_h3.vae_npu_fia import resolve_video_vae_fused_infer_attention
 
         video_options["use_fused_infer_attention"] = resolve_video_vae_fused_infer_attention(args.additional_config)
+    if args.diffusion_quantization_config is not None:
+        from vllm_omni.quantization import build_quant_config
+
+        video_options["quantization_config"] = build_quant_config(args.diffusion_quantization_config)
     return args, video_options
 
 
