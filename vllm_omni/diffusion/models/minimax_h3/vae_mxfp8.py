@@ -27,15 +27,19 @@ _MXFP8_FA_METADATA = AttentionMetadata(extra={"kv_cache_dtype": "mxfp8"})
 
 
 def supports_h3_vae_mxfp8_cpu_load(config: QuantizationConfig, device: torch.device) -> bool:
-    """Keep CPU placement when only the native H3 Video VAE needs device-side quantization."""
+    """Keep CPU placement when only H3 Video VAE projections or attention need quantization."""
     if device.type != "npu" or not isinstance(config, ComponentQuantizationConfig) or config.default_config is not None:
         return False
     components = config.component_configs
     video_vae_config = components.get("video_vae")
+    attention_config = components.get("video_vae_attention")
+    projections_enabled = video_vae_config is not None and video_vae_config.get_name() == "mxfp8"
+    attention_enabled = attention_config is not None and attention_config.get_name() == "npu_fia"
     return (
-        video_vae_config is not None
-        and video_vae_config.get_name() == "mxfp8"
-        and all(name == "video_vae" or child is None for name, child in components.items())
+        (projections_enabled or attention_enabled)
+        and (video_vae_config is None or projections_enabled)
+        and (attention_config is None or attention_enabled)
+        and all(name in ("video_vae", "video_vae_attention") or child is None for name, child in components.items())
     )
 
 
@@ -168,6 +172,7 @@ def install_h3_vae_mxfp8(
     *,
     device: torch.device,
     load_device: torch.device,
+    quantize_attention: bool = True,
 ) -> None:
     blocks = getattr(decoder, "transformer_blocks", None)
     if not isinstance(blocks, nn.ModuleList) or not blocks:
@@ -195,10 +200,11 @@ def install_h3_vae_mxfp8(
         # The released MiniMaxAI/MiniMax-H3 FL2VA and Ref2VA video_vae
         # attention.py delegates dense attention to flash.py, which calls
         # PyTorch SDPA without an explicit scale (1 / sqrt(head_dim)).
-        backend = FlashAttentionImpl(
-            num_heads=heads, head_size=head_dim, softmax_scale=head_dim**-0.5, qkv_layout="BSND"
-        )
-        attention_layers.append((attention, backend))
+        if quantize_attention:
+            backend = FlashAttentionImpl(
+                num_heads=heads, head_size=head_dim, softmax_scale=head_dim**-0.5, qkv_layout="BSND"
+            )
+            attention_layers.append((attention, backend))
         projections = (
             (attention, ("to_qkv", "to_out")),
             (getattr(block, "ff", None), ("w1", "w2")),

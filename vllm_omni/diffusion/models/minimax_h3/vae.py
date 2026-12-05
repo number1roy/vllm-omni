@@ -399,8 +399,15 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         self._pixel_transform = released_decoder_pixels if decoder_path is not None else None
         if self.encode_only and decoder_path is not None:
             raise ValueError("An encode-only VAE cannot load a replacement video decoder")
+        from .vae_npu_fia import resolve_h3_vae_fia_quantization
+
+        attention_quant = resolve_h3_vae_fia_quantization(
+            quantization_config, device, enabled=use_fused_infer_attention
+        )
+        if attention_quant is not None and (self.encode_only or decoder_path is not None or lightvae_decoder_path):
+            raise ValueError("Video VAE FIA quantization requires the native MiniMax H3 video decoder")
         decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device)
-        if decoder_quant is not None and use_fused_infer_attention:
+        if decoder_quant is not None and use_fused_infer_attention and attention_quant is None:
             raise ValueError("Video VAE FIA and MXFP8 attention cannot be enabled together")
         if decoder_quant is not None and (self.encode_only or decoder_path is not None or lightvae_decoder_path):
             raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
@@ -443,12 +450,20 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 device=device,
             )
         if decoder_quant is not None:
-            install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
+            install_h3_vae_mxfp8(
+                decoder,
+                decoder_quant,
+                device=device,
+                load_device=initial_device,
+                quantize_attention=attention_quant is None,
+            )
             self.remote.to(device=initial_device)
         if decoder is not None and decoder_path is None:
             from .vae_npu_fia import install_vae_npu_fia
 
-            install_vae_npu_fia(decoder, device, logger, enabled=use_fused_infer_attention)
+            install_vae_npu_fia(
+                decoder, device, logger, enabled=use_fused_infer_attention, quantization=attention_quant
+            )
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
         # The three decoder fast paths below are XPU-only: they were written
         # against the XPU kernels/compile stack and validated there. CUDA and

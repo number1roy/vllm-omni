@@ -65,6 +65,7 @@ save(
         "world_size": world,
         "precision": args.precision,
         "additional_config": args.additional_config,
+        "diffusion_quantization_config": args.diffusion_quantization_config,
     },
 )
 video = MiniMaxH3VideoVAE(
@@ -86,6 +87,7 @@ loaded = {
     "stack_decode_tiles": video.stack_decode_tiles,
     "reshape_installed": getattr(video, "_h3_vae_reshape_installed", False),
     "fia_installed": hasattr(video.model.decoder, "_h3_npu_fia_stats"),
+    "fia_precision": getattr(video.model.decoder, "_h3_npu_fia_precision", None),
 }
 save(f"video-loaded-rank{rank}.json", loaded)
 video_input = video_input.to(device)

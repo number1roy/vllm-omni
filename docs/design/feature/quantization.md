@@ -127,6 +127,16 @@ and also rejects `null` child entries when this path is enabled. See the
 [MXFP8 guide](../../user_guide/quantization/mxfp8.md) for supported checkpoints
 and residency modes.
 
+H3 decoder FIA activation quantization uses the separate, explicit
+`video_vae_attention` component with method `npu_fia`. It selects INT8 K/V on
+910B and MXFP8 attention on 950 without selecting projection weights. The
+existing additional-config FIA boolean still controls backend installation.
+When both the main MXFP8 decoder component and explicit FIA quantization are
+selected, the decoder converter installs projections only and FIA owns
+attention. Attention-only selection preserves CPU weight loading and the
+existing residency stagers. See the [FIA guide](../../user_guide/quantization/npu_fia.md)
+for eligibility, dtype-specific scale layouts and validation limits.
+
 ## Online and pre-quantized checkpoints
 
 The same method name can represent two different loading paths:
